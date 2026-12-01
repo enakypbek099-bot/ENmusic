@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "enabled": true,
+  "tokenPage": "https://music.apple.com/us/album/positions-deluxe-edition/1553944254",
+  "scriptPattern": "crossorigin src=\"(/assets/index.+?\\.js)\"",
+  "tokenKid": "WebPlayKid",
+  "apiBase": "https://amp-api.music.apple.com/v1/catalog",
+  "videoKeys": ["motionDetailTall", "motionDetailSquare", "motionSquareVideo1x1"],
+  "countries": ["us", "kz", "ru"]
+}
