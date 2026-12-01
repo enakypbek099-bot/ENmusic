@@ -1,0 +1,146 @@
+package com.enmusic.app.player
+
+import android.content.Context
+import android.content.SharedPreferences
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+
+enum class FxGroup(val key: String, val title: String) {
+    FX("fx", "Эффекты"),
+    EQ("eq", "Эквалайзер"),
+    VC("vc", "Коррекция громкости"),
+    HR("hr", "Hi-Res движок")
+}
+
+data class FxState(
+    val vc: Boolean = false,
+    val hr: Boolean = false,
+    val tx: Float = 0f,
+    val ty: Float = 0f,
+    val bal: Int = 0,
+    val mono: Boolean = false,
+    val vol: Int = 0,
+    val tl: Float = 0f,
+    val th: Float = 0f,
+    val rvOn: Boolean = false,
+    val size: Float = 50f,
+    val decay: Float = 2f,
+    val pre: Float = 20f,
+    val width: Float = 100f,
+    val tone: Float = 0f,
+    val mix: Float = 25f,
+    val virt: Float = 0f,
+    val gain: Float = 0f,
+    val sp: Float = 0f,
+    val vo: Float = 0f,
+    val vocal: Float = 1f
+) {
+    /** Эквалайзер работает только пока пользователь сам что-то изменил на его странице. */
+    val eqActive: Boolean
+        get() = tx != 0f || ty != 0f || bal != 0 || mono || vol != 0 || tl != 0f || th != 0f
+
+    fun persisted(): List<Any> =
+        listOf(vc, hr, rvOn, size, decay, pre, width, tone, mix, virt, gain, sp, vo)
+}
+
+object AudioFx {
+    var state by mutableStateOf(FxState())
+        private set
+
+    private var prefs: SharedPreferences? = null
+    private var engine: FxEngine? = null
+
+    fun init(ctx: Context) {
+        if (prefs != null) return
+        val p = ctx.applicationContext.getSharedPreferences("enmusic_fx", Context.MODE_PRIVATE)
+        prefs = p
+        p.edit().remove("eq_on").apply()
+        state = load(p)
+        resolve(p)
+    }
+
+    fun attach(e: FxEngine?) {
+        engine = e
+        e?.apply(state)
+    }
+
+    fun update(f: (FxState) -> FxState) {
+        val old = state
+        val n = f(old)
+        if (n == old) return
+        state = n
+        val p = prefs
+        if (p != null && n.persisted() != old.persisted()) save(p, n)
+        engine?.apply(n)
+        if (old.hr != n.hr) HiRes.onMaster(n.hr)
+    }
+
+    fun isOn(g: FxGroup, s: FxState = state): Boolean = when (g) {
+        FxGroup.VC -> s.vc
+        FxGroup.HR -> s.hr
+        FxGroup.EQ -> s.eqActive
+        FxGroup.FX -> s.rvOn || s.sp != 0f || s.vo != 0f
+    }
+
+    fun turnOff(g: FxGroup) {
+        update {
+            when (g) {
+                FxGroup.VC -> it.copy(vc = false)
+                FxGroup.HR -> it.copy(hr = false)
+                FxGroup.EQ -> it.copy(tx = 0f, ty = 0f, bal = 0, mono = false, vol = 0, tl = 0f, th = 0f)
+                FxGroup.FX -> it.copy(rvOn = false, sp = 0f, vo = 0f)
+            }
+        }
+    }
+
+    fun mark(g: FxGroup) {
+        prefs?.edit()?.putString("exl", g.key)?.apply()
+    }
+
+    private fun resolve(p: SharedPreferences) {
+        val on = FxGroup.entries.filter { isOn(it) }
+        if (on.size > 1) {
+            val last = p.getString("exl", null)
+            val keep = on.firstOrNull { it.key == last } ?: on[0]
+            on.forEach { if (it != keep) turnOff(it) }
+        }
+    }
+
+    private fun load(p: SharedPreferences): FxState {
+        val d = FxState()
+        return d.copy(
+            vc = p.getBoolean("vc", d.vc),
+            hr = false,
+            rvOn = p.getBoolean("rv_on", d.rvOn),
+            size = p.getFloat("rv_size", d.size).coerceIn(0f, 100f),
+            decay = p.getFloat("rv_decay", d.decay).coerceIn(0.2f, 10f),
+            pre = p.getFloat("rv_pre", d.pre).coerceIn(0f, 200f),
+            width = p.getFloat("rv_width", d.width).coerceIn(0f, 100f),
+            tone = p.getFloat("rv_tone", d.tone).coerceIn(-100f, 100f),
+            mix = p.getFloat("rv_mix", d.mix).coerceIn(0f, 100f),
+            virt = p.getFloat("rv_virt", d.virt).coerceIn(0f, 100f),
+            gain = p.getFloat("rv_gain", d.gain).coerceIn(-12f, 12f),
+            sp = p.getFloat("fx_sp", d.sp).coerceIn(-3f, 3f),
+            vo = p.getFloat("fx_vo", d.vo).coerceIn(-10f, 10f)
+        )
+    }
+
+    private fun save(p: SharedPreferences, s: FxState) {
+        p.edit()
+            .putBoolean("vc", s.vc)
+            .putBoolean("hr", s.hr)
+            .putBoolean("rv_on", s.rvOn)
+            .putFloat("rv_size", s.size)
+            .putFloat("rv_decay", s.decay)
+            .putFloat("rv_pre", s.pre)
+            .putFloat("rv_width", s.width)
+            .putFloat("rv_tone", s.tone)
+            .putFloat("rv_mix", s.mix)
+            .putFloat("rv_virt", s.virt)
+            .putFloat("rv_gain", s.gain)
+            .putFloat("fx_sp", s.sp)
+            .putFloat("fx_vo", s.vo)
+            .apply()
+    }
+}
