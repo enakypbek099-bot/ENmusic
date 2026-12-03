@@ -1,0 +1,44 @@
+name: Build APK
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install stable debug keystore
+        run: |
+          mkdir -p ~/.android
+          echo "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" | base64 -d > ~/.android/debug.keystore
+
+      - name: Set version from run number
+        run: |
+          sed -i "s/versionCode = [0-9]*/versionCode = ${{ github.run_number }}/" app/build.gradle.kts
+          sed -i "s/versionName = \"[^\"]*\"/versionName = \"1.${{ github.run_number }}\"/" app/build.gradle.kts
+          grep -n "versionCode\|versionName" app/build.gradle.kts
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.9
+
+      - name: Build debug APK
+        run: gradle assembleDebug --stacktrace
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: ENmusic-debug-apk
+          path: app/build/outputs/apk/debug/*.apk
