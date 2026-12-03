@@ -12,7 +12,7 @@ import androidx.compose.ui.unit.em
 object C {
     val Bg = Color.Black
     val Mut = Color(0xFFA29FAE)
-    val Red = Color(0xFFFA233B)
+    val Red = Color(0xFF0A84FF)
     val Matte = Color(0xEB2C2C30)
     val Mini = Color(0xF2222028)
     val MiniLine = Color(0x17FFFFFF)
