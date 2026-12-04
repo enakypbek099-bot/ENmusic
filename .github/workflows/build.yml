@@ -37,8 +37,12 @@ jobs:
       - name: Build debug APK
         run: gradle assembleDebug --stacktrace
 
+      - name: Rename APK with run number
+        run: |
+          mv app/build/outputs/apk/debug/*.apk "app/build/outputs/apk/debug/ENmusic-1.${{ github.run_number }}.apk"
+
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: ENmusic-debug-apk
+          name: ENmusic-${{ github.run_number }}
           path: app/build/outputs/apk/debug/*.apk
