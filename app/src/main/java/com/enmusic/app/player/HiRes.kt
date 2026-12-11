@@ -1,0 +1,908 @@
+package com.enmusic.app.player
+
+import android.content.Context
+import android.content.SharedPreferences
+import android.media.AudioAttributes
+import android.media.AudioDeviceCallback
+import android.media.AudioDeviceInfo
+import android.media.AudioFormat
+import android.media.AudioManager
+import android.media.AudioMixerAttributes
+import android.media.AudioTrack
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.media3.common.C
+import androidx.media3.common.Format
+import androidx.media3.common.MimeTypes
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.audio.AudioSink
+import androidx.media3.exoplayer.audio.ForwardingAudioSink
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.util.Locale
+import kotlin.math.abs
+import kotlin.math.exp
+import kotlin.math.max
+import kotlin.math.pow
+
+/** Куда сейчас идёт звук. У каждого выхода свои настройки Hi-Res. */
+enum class HrOut(val key: String, val title: String) {
+    USB("usb", "USB"),
+    BT("bt", "Bluetooth"),
+    DEV("dev", "Устройство")
+}
+
+/**
+ * Разрядность потока, который приложение отдаёт в систему.
+ * AUTO: 16 бит остаётся 16 бит, 24/32 бит и float уходят как Float 32 без потерь.
+ * PCM24 / PCM32: данные квантуются до 24 / 32 бит (с дизерингом при понижении разрядности).
+ */
+enum class HrDepth(val key: String, val label: String) {
+    AUTO("auto", "Как в файле"),
+    PCM16("p16", "16 бит"),
+    PCM24("p24", "24 бит"),
+    PCM32("p32", "32 бит"),
+    FLOAT("f32", "Float 32")
+}
+
+/** Верхний предел безопасного усиления, дБ. */
+const val HR_MAX_GAIN_DB = 6f
+
+data class HrProfile(
+    val depth: HrDepth = HrDepth.AUTO,
+    /** 0 = частота файла. Другое значение работает, только если выход сам подтвердил эту частоту. */
+    val rate: Int = 0,
+    val perfect: Boolean = false,
+    /** Усиление 0..+6 дБ с True Peak лимитером (-0.5 dBFS). При perfect = true не применяется. */
+    val gainDb: Float = 0f
+) {
+    /** Усиление, которое реально применяется. */
+    val gainActiveDb: Float
+        get() = if (perfect) 0f else gainDb.coerceIn(0f, HR_MAX_GAIN_DB)
+}
+
+/**
+ * Что реально умеет выход (ответ системы, не догадка).
+ * rates: частоты, подтверждённые AudioDeviceInfo / микшером. encodings: кодировки C.ENCODING_PCM_*.
+ * Пустой список значит, что устройство ничего не сообщило.
+ */
+data class HrCaps(
+    val rates: List<Int> = emptyList(),
+    val perfect: Boolean = false,
+    val encodings: List<Int> = emptyList()
+) {
+    val maxRate: Int get() = rates.maxOrNull() ?: 0
+
+    /** Умеет ли выход эту разрядность сам. Если устройство ничего не сообщило, считаем, что умеет. */
+    fun supports(d: HrDepth): Boolean {
+        if (encodings.isEmpty()) return true
+        return when (d) {
+            HrDepth.AUTO -> true
+            HrDepth.PCM16 -> C.ENCODING_PCM_16BIT in encodings
+            HrDepth.PCM24 -> C.ENCODING_PCM_24BIT in encodings
+            HrDepth.PCM32 -> C.ENCODING_PCM_32BIT in encodings
+            HrDepth.FLOAT -> C.ENCODING_PCM_FLOAT in encodings
+        }
+    }
+}
+
+data class HrStatus(
+    val route: String = "",
+    val stream: String = "",
+    val mode: String = ""
+)
+
+fun hzLabel(hz: Int): String {
+    if (hz <= 0) return "—"
+    if (hz % 1000 == 0) return "${hz / 1000} кГц"
+    return String.format(Locale.forLanguageTag("ru"), "%.1f", hz / 1000.0) + " кГц"
+}
+
+fun encLabel(enc: Int): String = when (enc) {
+    C.ENCODING_PCM_16BIT -> "16 бит"
+    C.ENCODING_PCM_24BIT -> "24 бит"
+    C.ENCODING_PCM_32BIT -> "32 бит"
+    C.ENCODING_PCM_FLOAT -> "Float 32"
+    else -> "—"
+}
+
+object HiRes {
+    var profiles by mutableStateOf(HrOut.entries.associateWith { HrProfile() })
+        private set
+    var route by mutableStateOf(HrOut.DEV)
+        internal set
+    var caps by mutableStateOf(HrCaps())
+        internal set
+    var status by mutableStateOf(HrStatus())
+        internal set
+
+    internal var engine: HiResEngine? = null
+    internal var rebuild: ((Boolean) -> Unit)? = null
+
+    private var prefs: SharedPreferences? = null
+
+    fun init(ctx: Context) {
+        if (prefs != null) return
+        val p = ctx.applicationContext.getSharedPreferences("enmusic_fx", Context.MODE_PRIVATE)
+        prefs = p
+        profiles = HrOut.entries.associateWith { o ->
+            val d = HrProfile()
+            HrProfile(
+                depth = HrDepth.entries.firstOrNull { it.key == p.getString("hr_${o.key}_depth", null) } ?: d.depth,
+                rate = p.getInt("hr_${o.key}_rate", d.rate),
+                perfect = p.getBoolean("hr_${o.key}_perfect", d.perfect),
+                gainDb = p.getFloat("hr_${o.key}_gain", d.gainDb).coerceIn(0f, HR_MAX_GAIN_DB)
+            )
+        }
+    }
+
+    fun profile(o: HrOut): HrProfile = profiles.getValue(o)
+
+    fun update(o: HrOut, refresh: Boolean = true, f: (HrProfile) -> HrProfile) {
+        val old = profile(o)
+        val raw = f(old)
+        val n = if (raw.gainDb < 0f || raw.gainDb > HR_MAX_GAIN_DB) {
+            raw.copy(gainDb = raw.gainDb.coerceIn(0f, HR_MAX_GAIN_DB))
+        } else {
+            raw
+        }
+        if (n == old) return
+        profiles = profiles + (o to n)
+        prefs?.edit()
+            ?.putString("hr_${o.key}_depth", n.depth.key)
+            ?.putInt("hr_${o.key}_rate", n.rate)
+            ?.putBoolean("hr_${o.key}_perfect", n.perfect)
+            ?.putFloat("hr_${o.key}_gain", n.gainDb)
+            ?.apply()
+        if (refresh) engine?.profileChanged(o, depthChanged = n.depth != old.depth)
+    }
+
+    internal fun onMaster(on: Boolean) {
+        rebuild?.invoke(on)
+    }
+}
+
+/**
+ * Обёртка над DefaultAudioSink.
+ *
+ * Внутренний sink создаётся с float-выходом: 24/32-битные файлы и float идут в систему как Float 32
+ * без урезания до 16 бит (в обычном режиме ExoPlayer режет их до 16 бит). Обработчики звука
+ * (эквалайзер, баланс, скорость) при float-выходе в ExoPlayer не работают, поэтому этот режим
+ * включается только вместе с Hi-Res движком, когда все эффекты выключены.
+ *
+ * Здесь выбирается разрядность потока: 16 бит (TPDF-дизеринг), 24 бит (packed, little-endian), 32 бит, Float 32.
+ * 24 бит внутри Float 32 передаются точно (у float 24 бита мантиссы). Если внутренний sink сам переводит
+ * 24/32 бит в float, на выходе в систему будет Float 32 с данными нужной разрядности.
+ *
+ * При gainDb > 0 звук усиливается и проходит True Peak лимитер с потолком -0.5 dBFS:
+ * оценка межсэмпловых пиков, быстрая атака, релиз 80 мс, мягкое колено у потолка.
+ * Для конвертации используется один переиспользуемый прямой буфер, он растёт только при необходимости.
+ */
+@OptIn(UnstableApi::class)
+class HiResAudioSink(inner: AudioSink) : ForwardingAudioSink(inner) {
+    @Volatile
+    var depth: HrDepth = HrDepth.AUTO
+
+    /** Усиление, дБ (0..6). Движок ставит уже с учётом perfect. */
+    @Volatile
+    var gainDb: Float = 0f
+
+    /** Вызывается из потока плеера: (частота, итоговая кодировка, которая уходит в систему). */
+    @Volatile
+    var onFormat: ((Int, Int) -> Unit)? = null
+
+    private var inEnc = C.ENCODING_INVALID
+    private var outEnc = C.ENCODING_INVALID
+    private var ch = 2
+    private var rate = 44100
+
+    private var conv: ByteBuffer? = null
+    private var convSrc: ByteBuffer? = null
+    private var passBuf: ByteBuffer? = null
+    private var poolBuf: ByteBuffer? = null
+    private var rng = 0x2545F491
+
+    // Состояние усиления и лимитера.
+    private var gl = 1.0
+    private var lg = 1.0
+    private var gainK = 0.001
+    private var atkK = 0.0
+    private var relK = 0.999
+    private var xs = DoubleArray(2)
+    private var h1 = DoubleArray(2)
+    private var h2 = DoubleArray(2)
+
+    override fun configure(inputFormat: Format, specifiedBufferSize: Int, outputChannels: IntArray?) {
+        var f = inputFormat
+        inEnc = C.ENCODING_INVALID
+        outEnc = C.ENCODING_INVALID
+        conv = null
+        convSrc = null
+        passBuf = null
+        clearPool()
+        val raw = MimeTypes.AUDIO_RAW == inputFormat.sampleMimeType
+        if (raw) {
+            val src = inputFormat.pcmEncoding
+            val want = when (depth) {
+                HrDepth.PCM16 -> C.ENCODING_PCM_16BIT
+                HrDepth.PCM24 -> C.ENCODING_PCM_24BIT
+                HrDepth.PCM32 -> C.ENCODING_PCM_32BIT
+                HrDepth.FLOAT -> C.ENCODING_PCM_FLOAT
+                HrDepth.AUTO -> src
+            }
+            if (width(src) > 0) {
+                inEnc = src
+                outEnc = want
+                ch = max(1, inputFormat.channelCount)
+                rate = if (inputFormat.sampleRate > 0) inputFormat.sampleRate else 44100
+                initDsp()
+                if (want != src) f = inputFormat.buildUpon().setPcmEncoding(want).build()
+            }
+        }
+        try {
+            super.configure(f, specifiedBufferSize, outputChannels)
+        } catch (e: AudioSink.ConfigurationException) {
+            // Внутренний sink формат не принял: наше состояние не должно остаться «настроенным».
+            inEnc = C.ENCODING_INVALID
+            outEnc = C.ENCODING_INVALID
+            throw e
+        }
+        if (raw) onFormat?.invoke(f.sampleRate, finalEnc(f.pcmEncoding))
+    }
+
+    override fun handleBuffer(buffer: ByteBuffer, presentationTimeUs: Long, encodedAccessUnitCount: Int): Boolean {
+        if (inEnc == C.ENCODING_INVALID) {
+            return super.handleBuffer(buffer, presentationTimeUs, encodedAccessUnitCount)
+        }
+        var c = conv
+        if (c == null || convSrc !== buffer) {
+            // Решение принимается один раз на буфер: повторные вызовы с тем же буфером идут тем же путём.
+            if (passBuf !== buffer) {
+                if (needConvert()) {
+                    c = convert(buffer)
+                    conv = c
+                    convSrc = buffer
+                    passBuf = null
+                } else {
+                    passBuf = buffer
+                }
+            }
+        }
+        if (passBuf === buffer) {
+            val done = super.handleBuffer(buffer, presentationTimeUs, encodedAccessUnitCount)
+            if (done) passBuf = null
+            return done
+        }
+        val done = super.handleBuffer(conv!!, presentationTimeUs, encodedAccessUnitCount)
+        if (done) {
+            conv = null
+            convSrc = null
+        }
+        return done
+    }
+
+    override fun flush() {
+        conv = null
+        convSrc = null
+        passBuf = null
+        clearPool()
+        resetDsp()
+        super.flush()
+    }
+
+    override fun reset() {
+        conv = null
+        convSrc = null
+        passBuf = null
+        clearPool()
+        resetDsp()
+        super.reset()
+    }
+
+    private fun needConvert(): Boolean =
+        outEnc != inEnc || gainDb > 0f || gl > 1.0001
+
+    private fun finalEnc(e: Int): Int = when (e) {
+        C.ENCODING_PCM_24BIT, C.ENCODING_PCM_32BIT, C.ENCODING_PCM_FLOAT -> C.ENCODING_PCM_FLOAT
+        else -> e
+    }
+
+    private fun width(e: Int): Int = when (e) {
+        C.ENCODING_PCM_16BIT -> 2
+        C.ENCODING_PCM_24BIT -> 3
+        C.ENCODING_PCM_32BIT, C.ENCODING_PCM_FLOAT -> 4
+        else -> 0
+    }
+
+    private fun bits(e: Int): Int = when (e) {
+        C.ENCODING_PCM_16BIT -> 16
+        C.ENCODING_PCM_24BIT -> 24
+        else -> 32
+    }
+
+    private fun initDsp() {
+        xs = DoubleArray(ch)
+        h1 = DoubleArray(ch)
+        h2 = DoubleArray(ch)
+        gainK = 1.0 - exp(-1.0 / (rate * 0.020))
+        atkK = exp(-1.0 / (rate * 0.0002))
+        relK = exp(-1.0 / (rate * 0.080))
+        resetDsp()
+    }
+
+    private fun resetDsp() {
+        gl = 1.0
+        lg = 1.0
+        java.util.Arrays.fill(h1, 0.0)
+        java.util.Arrays.fill(h2, 0.0)
+    }
+
+    private fun rnd(): Int {
+        var x = rng
+        x = x xor (x shl 13)
+        x = x xor (x ushr 17)
+        x = x xor (x shl 5)
+        rng = x
+        return x
+    }
+
+    /** Треугольный дизеринг, ±1 младший бит целевой шкалы. */
+    private fun tpdf(): Double {
+        val a = (rnd() ushr 8) * (1.0 / 16777216.0)
+        val b = (rnd() ushr 8) * (1.0 / 16777216.0)
+        return a - b
+    }
+
+    /** Остаток прошлого формата не должен попасть в новый: пул обнуляется (позиция 0, лимит 0). */
+    private fun clearPool() {
+        poolBuf?.let {
+            it.clear()
+            it.limit(0)
+        }
+    }
+
+    /** Один прямой буфер на всё время работы: растёт только когда не хватает места. */
+    private fun pooled(bytes: Int): ByteBuffer {
+        var b = poolBuf
+        if (b == null || b.capacity() < bytes) {
+            b = ByteBuffer.allocateDirect(max(bytes, 65536) * 2).order(ByteOrder.nativeOrder())
+            poolBuf = b
+        }
+        b.clear()
+        b.order(ByteOrder.nativeOrder())
+        return b
+    }
+
+    private fun read(src: ByteBuffer): Double = when (inEnc) {
+        C.ENCODING_PCM_16BIT -> src.getShort() * (1.0 / 32768.0)
+        C.ENCODING_PCM_24BIT -> {
+            val b0 = src.get().toInt() and 0xFF
+            val b1 = src.get().toInt() and 0xFF
+            val b2 = src.get().toInt()
+            ((b2 shl 16) or (b1 shl 8) or b0) * (1.0 / 8388608.0)
+        }
+        C.ENCODING_PCM_32BIT -> src.getInt() * (1.0 / 2147483648.0)
+        else -> {
+            val f = src.getFloat()
+            if (f.isFinite()) f.toDouble() else 0.0
+        }
+    }
+
+    private fun put(out: ByteBuffer, v: Double, dither: Boolean) {
+        val y = if (v.isFinite()) v else 0.0
+        when (outEnc) {
+            // Float: строго нормализованный диапазон, без умножения на 32768 и без Short-данных.
+            C.ENCODING_PCM_FLOAT -> out.putFloat(y.coerceIn(-1.0, 1.0).toFloat())
+            C.ENCODING_PCM_16BIT -> {
+                var s = y * 32768.0
+                if (dither) s += tpdf()
+                val q = Math.round(s)
+                out.putShort((if (q > 32767L) 32767L else if (q < -32768L) -32768L else q).toInt().toShort())
+            }
+            C.ENCODING_PCM_24BIT -> {
+                var s = y * 8388608.0
+                if (dither) s += tpdf()
+                var q = Math.round(s)
+                if (q > 8388607L) q = 8388607L else if (q < -8388608L) q = -8388608L
+                out.put(q.toByte())
+                out.put((q shr 8).toByte())
+                out.put((q shr 16).toByte())
+            }
+            else -> {
+                val q = Math.round(y * 2147483648.0)
+                out.putInt((if (q > 2147483647L) 2147483647L else if (q < -2147483648L) -2147483648L else q).toInt())
+            }
+        }
+    }
+
+    /** Мягкое колено у потолка: ниже KNEE сигнал не меняется, выше плавно прижимается к CEIL и не пересекает его. */
+    private fun softCeil(v: Double): Double {
+        val a = abs(v)
+        if (a <= KNEE) return v
+        val t = (a - KNEE) / (CEIL - KNEE)
+        val y = KNEE + (CEIL - KNEE) * (t / (1.0 + t))
+        return if (v < 0.0) -y else y
+    }
+
+    /** Читает буфер, возвращает переиспользуемый прямой буфер с нужной кодировкой. */
+    private fun convert(src: ByteBuffer): ByteBuffer {
+        val inW = width(inEnc)
+        val outW = width(outEnc)
+        val n = ch
+        // Вход читается относительными get*(): порядок байт обязан быть native, иначе будет цифровой скрежет.
+        src.order(ByteOrder.nativeOrder())
+        val frames = src.remaining() / (inW * n)
+        val out = pooled(frames * n * outW)
+        val gt = 10.0.pow(gainDb.toDouble().coerceIn(0.0, HR_MAX_GAIN_DB.toDouble()) / 20.0)
+        val outBits = bits(outEnc)
+        val dither = outBits <= 24 && (outBits < bits(inEnc) || gt > 1.0 || gl > 1.0001)
+        for (i in 0 until frames) {
+            for (c in 0 until n) xs[c] = read(src)
+            if (gl != gt) {
+                gl += (gt - gl) * gainK
+                if (abs(gt - gl) < 1e-5) gl = gt
+            }
+            if (gl != 1.0) for (c in 0 until n) xs[c] *= gl
+            if (gt > 1.0 || gl > 1.0001) {
+                // Оценка межсэмпл­ового пика: парабола через три последних отсчёта, середина последнего интервала.
+                var pk = 0.0
+                for (c in 0 until n) {
+                    val x = xs[c]
+                    val m = abs(0.375 * x + 0.75 * h1[c] - 0.125 * h2[c])
+                    pk = max(pk, max(abs(x), m))
+                    h2[c] = h1[c]
+                    h1[c] = x
+                }
+                val tgt = if (pk > CEIL) CEIL / pk else 1.0
+                lg = tgt + (lg - tgt) * (if (tgt < lg) atkK else relK)
+                for (c in 0 until n) xs[c] = softCeil(xs[c] * lg)
+            } else {
+                lg = 1.0
+            }
+            for (c in 0 until n) put(out, xs[c], dither)
+        }
+        // Позиция уже сдвинута относительными get*(): второй сдвиг вылетал за limit. Хвост меньше кадра отбрасываем.
+        src.position(src.limit())
+        out.flip()
+        return out
+    }
+
+    private companion object {
+        /** Потолок -0.5 dBFS. */
+        const val CEIL = 0.944061
+
+        /** Начало мягкого колена, около -1 dBFS. */
+        const val KNEE = 0.89
+    }
+}
+
+/**
+ * Следит за тем, куда идёт звук (USB / Bluetooth / устройство), подставляет настройки этого выхода,
+ * спрашивает у системы, что выход реально умеет, управляет целевой частотой нативного ресемплера
+ * и на Android 14+ просит у USB-ЦАП нужные частоту и режим (в том числе bit-perfect).
+ */
+@OptIn(UnstableApi::class)
+class HiResEngine(
+    private val ctx: Context,
+    private val player: ExoPlayer,
+    private val sink: HiResAudioSink,
+    private val resampler: NativeResamplerProcessor? = null,
+    private val direct: Direct32AudioSink? = null
+) {
+    private val am: AudioManager = ctx.getSystemService(AudioManager::class.java)!!
+    private val ui = Handler(Looper.getMainLooper())
+    private var dev: AudioDeviceInfo? = null
+    private var out = HrOut.DEV
+    private var fileRate = 0
+    private var streamEnc = C.ENCODING_INVALID
+    private var lastTarget = 0
+    private var mixedDev: AudioDeviceInfo? = null
+    private var mixKey = ""
+    private var mixRate = 0
+    private var bitPerfect = false
+    private var mixerOff = false
+    private var lastRecover = 0L
+
+    // Реально открытый формат прямого 32-битного трека (Direct32AudioSink).
+    private var directOn = false
+    private var directRate = 0
+
+    private val cb = object : AudioDeviceCallback() {
+        override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>) {
+            mixerOff = false
+            refresh(false)
+        }
+
+        override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>) {
+            refresh(false)
+        }
+    }
+
+    fun start() {
+        HiRes.engine = this
+        player.volume = 1f
+        sink.onFormat = { rate, enc -> ui.post { onFormat(rate, enc) } }
+        direct?.onOpened = { rate, isDirect -> ui.post { onDirect(rate, isDirect) } }
+        am.registerAudioDeviceCallback(cb, ui)
+        refresh(false)
+    }
+
+    fun release() {
+        sink.onFormat = null
+        direct?.onOpened = null
+        direct?.requestDirect = false
+        try {
+            am.unregisterAudioDeviceCallback(cb)
+        } catch (t: Throwable) {
+        }
+        ui.removeCallbacksAndMessages(null)
+        resampler?.targetRate = 0
+        lastTarget = 0
+        sink.gainDb = 0f
+        clearMixer()
+        if (HiRes.engine === this) HiRes.engine = null
+    }
+
+    fun profileChanged(o: HrOut, depthChanged: Boolean) {
+        if (o != out) return
+        mixerOff = false
+        refresh(depthChanged)
+    }
+
+    /** Вызывается при ошибке плеера в режиме Hi-Res: сбрасывает смелые настройки USB. Возвращает true, если что-то поменяли. */
+    fun recover(): Boolean {
+        val now = SystemClock.elapsedRealtime()
+        if (now - lastRecover < 8000L) return false
+        lastRecover = now
+        mixerOff = true
+        clearMixer()
+        resampler?.targetRate = 0
+        lastTarget = 0
+        HiRes.update(out, refresh = false) { it.copy(perfect = false, rate = 0) }
+        publish()
+        return true
+    }
+
+    private fun onFormat(rate: Int, enc: Int) {
+        if (rate == fileRate && enc == streamEnc) {
+            // Формат тот же, но ресемплер мог перенастроиться после перезапуска: обновляем статус.
+            publish()
+            return
+        }
+        fileRate = rate
+        streamEnc = enc
+        refresh(false)
+    }
+
+    /** Direct32AudioSink сообщает, что реально открыто: прямой 32-битный трек или запасной sink. */
+    private fun onDirect(rate: Int, isDirect: Boolean) {
+        if (directOn == isDirect && directRate == rate) return
+        directOn = isDirect
+        directRate = rate
+        publish()
+    }
+
+    fun refresh(forceRestart: Boolean) {
+        detectRoute()
+        val prof = HiRes.profile(out)
+        sink.depth = prof.depth
+        sink.gainDb = prof.gainActiveDb
+        direct?.requestDirect = prof.depth == HrDepth.PCM32
+        HiRes.caps = queryCaps(dev)
+
+        var changed = false
+        val target = planTarget(prof)
+        if (resampler != null) {
+            if (eff(lastTarget) != eff(target)) changed = true
+            lastTarget = target
+            resampler.targetRate = target
+        }
+
+        val mixChanged = if (out == HrOut.USB && Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            applyMixer(prof)
+        } else {
+            clearMixer()
+        }
+        if (mixChanged) changed = true
+
+        publish()
+        if (forceRestart || changed) restart()
+    }
+
+    /** Целевая частота имеет смысл только выше частоты файла. */
+    private fun eff(t: Int): Int = if (t > fileRate) t else 0
+
+    /** Частота для ресемплера: только если выход сам подтвердил её, и не в bit-perfect. */
+    private fun planTarget(prof: HrProfile): Int {
+        if (resampler == null || prof.perfect || prof.rate <= 0 || fileRate <= 0) return 0
+        if (prof.rate <= fileRate) return 0
+        val rates = HiRes.caps.rates
+        if (rates.isEmpty() || prof.rate !in rates) return 0
+        return prof.rate
+    }
+
+    /** Остановка и повторная подготовка: позиция и очередь сохраняются, формат применяется заново. */
+    private fun restart() {
+        if (player.mediaItemCount == 0 || player.playbackState == androidx.media3.common.Player.STATE_IDLE) return
+        val play = player.playWhenReady
+        player.stop()
+        player.prepare()
+        player.playWhenReady = play
+    }
+
+    private fun detectRoute() {
+        var routed: AudioDeviceInfo? = null
+        if (Build.VERSION.SDK_INT >= 33) {
+            try {
+                val aa = AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                    .build()
+                routed = am.getAudioDevicesForAttributes(aa).firstOrNull()
+            } catch (t: Throwable) {
+            }
+        }
+        if (routed == null) {
+            val all = am.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+            routed = all.lastOrNull { isUsb(it.type) } ?: all.lastOrNull { isBt(it.type) }
+        }
+        dev = routed
+        out = when {
+            routed == null -> HrOut.DEV
+            isUsb(routed.type) -> HrOut.USB
+            isBt(routed.type) -> HrOut.BT
+            else -> HrOut.DEV
+        }
+    }
+
+    /**
+     * Реальные возможности выхода: AudioDeviceInfo.getSampleRates() и getEncodings() для любого выхода,
+     * плюс getSupportedMixerAttributes() для USB на Android 14+. Берутся только частоты от 44.1 кГц,
+     * до 384 кГц и кодировки до 32 бит, которые устройство само назвало.
+     */
+    private fun queryCaps(d: AudioDeviceInfo?): HrCaps {
+        val rates = sortedSetOf<Int>()
+        val encs = linkedSetOf<Int>()
+        var perfect = false
+        if (d != null) {
+            try {
+                for (r in d.sampleRates) if (r in MIN_RATE..MAX_RATE) rates.add(r)
+            } catch (t: Throwable) {
+            }
+            try {
+                for (e in d.encodings) cEnc(e)?.let { encs.add(it) }
+            } catch (t: Throwable) {
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE && isUsb(d.type)) {
+                try {
+                    for (m in am.getSupportedMixerAttributes(d)) {
+                        val r = m.format.sampleRate
+                        if (r in MIN_RATE..MAX_RATE) rates.add(r)
+                        cEnc(m.format.encoding)?.let { encs.add(it) }
+                        if (m.mixerBehavior == AudioMixerAttributes.MIXER_BEHAVIOR_BIT_PERFECT) perfect = true
+                    }
+                } catch (t: Throwable) {
+                }
+            }
+        }
+        // Внутренний выход (HrOut.DEV): AudioDeviceInfo часто отдаёт только 48000 и 16 бит,
+        // поэтому дополнительно спрашиваем сам AudioTrack / AudioManager.
+        if (d == null || !(isUsb(d.type) || isBt(d.type))) {
+            for (r in PROBE_RATES) if (probeFormat(r, AudioFormat.ENCODING_PCM_FLOAT)) rates.add(r)
+            encs.add(C.ENCODING_PCM_16BIT)
+            for (e in PROBE_ENCS) if (probeFormat(48000, e)) cEnc(e)?.let { encs.add(it) }
+        }
+        return HrCaps(rates.toList(), perfect, encs.sortedBy { encRank(androidEnc(it)) })
+    }
+
+    /** true, если AudioTrack принимает такую пару частота/кодировка (стерео), либо система подтверждает direct playback. */
+    private fun probeFormat(rate: Int, enc: Int): Boolean {
+        try {
+            if (AudioTrack.getMinBufferSize(rate, AudioFormat.CHANNEL_OUT_STEREO, enc) > 0) return true
+        } catch (t: Throwable) {
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            try {
+                val f = AudioFormat.Builder()
+                    .setSampleRate(rate)
+                    .setEncoding(enc)
+                    .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
+                    .build()
+                return AudioTrack.isDirectPlaybackSupported(f, mixerAttrs())
+            } catch (t: Throwable) {
+            }
+        }
+        return false
+    }
+
+    private fun cEnc(e: Int): Int? = when (e) {
+        AudioFormat.ENCODING_PCM_16BIT -> C.ENCODING_PCM_16BIT
+        AudioFormat.ENCODING_PCM_24BIT_PACKED -> C.ENCODING_PCM_24BIT
+        AudioFormat.ENCODING_PCM_32BIT -> C.ENCODING_PCM_32BIT
+        AudioFormat.ENCODING_PCM_FLOAT -> C.ENCODING_PCM_FLOAT
+        else -> null
+    }
+
+    private fun encRank(e: Int): Int = when (e) {
+        AudioFormat.ENCODING_PCM_FLOAT -> 4
+        AudioFormat.ENCODING_PCM_32BIT -> 3
+        AudioFormat.ENCODING_PCM_24BIT_PACKED -> 2
+        AudioFormat.ENCODING_PCM_16BIT -> 1
+        else -> 0
+    }
+
+    private fun androidEnc(c: Int): Int = when (c) {
+        C.ENCODING_PCM_FLOAT -> AudioFormat.ENCODING_PCM_FLOAT
+        C.ENCODING_PCM_32BIT -> AudioFormat.ENCODING_PCM_32BIT
+        C.ENCODING_PCM_24BIT -> AudioFormat.ENCODING_PCM_24BIT_PACKED
+        else -> AudioFormat.ENCODING_PCM_16BIT
+    }
+
+    private fun mixerAttrs(): AudioAttributes = AudioAttributes.Builder()
+        .setUsage(AudioAttributes.USAGE_MEDIA)
+        .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+        .build()
+
+    /** true, если настройки микшера поменялись и плееру нужно перезапустить поток. */
+    @androidx.annotation.RequiresApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
+    private fun applyMixer(prof: HrProfile): Boolean {
+        val d = dev ?: return clearMixer()
+        if (mixerOff) return clearMixer()
+        val supported: List<AudioMixerAttributes> = try {
+            am.getSupportedMixerAttributes(d)
+        } catch (t: Throwable) {
+            emptyList()
+        }
+        if (supported.isEmpty() || fileRate <= 0) return clearMixer()
+
+        // Если ресемплер включён, поток уже идёт в Float 32 на целевой частоте: микшер просим о том же.
+        val rate = when {
+            prof.perfect -> fileRate
+            lastTarget > fileRate -> lastTarget
+            resampler == null && prof.rate > 0 -> prof.rate
+            else -> fileRate
+        }
+        val enc = androidEnc(if (!prof.perfect && lastTarget > fileRate) C.ENCODING_PCM_FLOAT else streamEnc)
+        var pick: AudioMixerAttributes? = null
+        if (prof.perfect) {
+            pick = supported.firstOrNull {
+                it.mixerBehavior == AudioMixerAttributes.MIXER_BEHAVIOR_BIT_PERFECT &&
+                    it.format.sampleRate == rate && it.format.encoding == enc
+            }
+        }
+        if (pick == null) {
+            pick = supported
+                .filter { it.mixerBehavior == AudioMixerAttributes.MIXER_BEHAVIOR_DEFAULT && it.format.sampleRate == rate }
+                .maxByOrNull { encRank(it.format.encoding) }
+        }
+        if (pick == null) return clearMixer()
+
+        val key = "${d.id}|${pick.format.sampleRate}|${pick.format.encoding}|${pick.mixerBehavior}"
+        if (key == mixKey && mixedDev?.id == d.id) return false
+        val ok = try {
+            am.setPreferredMixerAttributes(mixerAttrs(), d, pick)
+        } catch (t: Throwable) {
+            false
+        }
+        if (!ok) return clearMixer()
+        mixedDev = d
+        mixKey = key
+        mixRate = pick.format.sampleRate
+        bitPerfect = pick.mixerBehavior == AudioMixerAttributes.MIXER_BEHAVIOR_BIT_PERFECT
+        return true
+    }
+
+    /** true, если до этого что-то было выставлено и теперь снято. */
+    private fun clearMixer(): Boolean {
+        val d = mixedDev
+        mixedDev = null
+        mixKey = ""
+        mixRate = 0
+        bitPerfect = false
+        if (d == null) return false
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            try {
+                am.clearPreferredMixerAttributes(mixerAttrs(), d)
+            } catch (t: Throwable) {
+            }
+        }
+        return true
+    }
+
+    private fun publish() {
+        HiRes.route = out
+        val name = dev?.productName?.toString().orEmpty().trim()
+        val routeText = if (name.isEmpty() || name.equals("null", true)) out.title else "${out.title} · $name"
+        val prof = HiRes.profile(out)
+
+        // Реальный формат потока: если ресемплер активен, поток идёт в Float 32 на целевой частоте.
+        val resOn = lastTarget > fileRate && resampler?.isActive == true
+        val direct32 = directOn && prof.depth == HrDepth.PCM32
+        val rate = if (direct32 && directRate > 0) directRate else if (resOn) lastTarget else fileRate
+        val enc = if (direct32) C.ENCODING_PCM_32BIT else if (resOn) C.ENCODING_PCM_FLOAT else streamEnc
+
+        val stream = if (rate > 0 && enc != C.ENCODING_INVALID) {
+            var s = "${encLabel(enc)} · ${hzLabel(rate)}"
+            if (resOn) s += " · из ${hzLabel(fileRate)}"
+            when (prof.depth) {
+                HrDepth.PCM24 -> s += " · данные 24 бит"
+                HrDepth.PCM32 -> if (!direct32) s += " · данные 32 бит"
+                else -> {}
+            }
+            s
+        } else {
+            "Нажмите play, чтобы увидеть формат"
+        }
+
+        var mode = when {
+            out == HrOut.USB && bitPerfect -> "Bit-perfect: звук идёт в ЦАП без изменений. Громкость — кнопками ЦАПа или телефона на максимум."
+            out == HrOut.USB && mixedDev != null && mixRate != rate -> "USB: система пересчитывает ${hzLabel(rate)} в ${hzLabel(mixRate)}."
+            out == HrOut.USB && mixedDev != null && prof.perfect -> "USB: для этого формата ЦАП не предлагает bit-perfect, звук идёт через микшер Android."
+            out == HrOut.USB && mixedDev != null -> "USB: ЦАП работает на частоте потока, ${hzLabel(mixRate)}."
+            out == HrOut.USB -> "USB: ЦАП или прошивка не дали выбрать формат, его выбирает система."
+            out == HrOut.BT -> "Bluetooth: кодек и частоту выбирает система, приложение отдаёт чистый поток."
+            else -> "Звук идёт через микшер Android без обработки приложением."
+        }
+        if (prof.depth == HrDepth.PCM32 && fileRate > 0) {
+            mode += if (direct32) {
+                " AudioTrack открыт напрямую: 32 бит int (Q.31), системный Spatializer для потока запрещён."
+            } else {
+                " 32 бит int напрямую открыть не удалось, звук идёт через Float 32."
+            }
+        }
+        if (resOn) mode = "Ресемплер Oboe (Best): ${hzLabel(fileRate)} → ${hzLabel(lastTarget)}. $mode"
+        val g = prof.gainActiveDb
+        if (g > 0f) {
+            mode += " Усиление +" + String.format(Locale.forLanguageTag("ru"), "%.1f", g) + " дБ, лимитер -0.5 dBFS."
+        }
+        HiRes.status = HrStatus(routeText, stream, mode)
+    }
+
+    companion object {
+        private const val MIN_RATE = 44100
+        private const val MAX_RATE = 384000
+
+        /** Частоты, которые проверяются напрямую (кратные 44,1 и 48 кГц до 384 кГц). */
+        private val PROBE_RATES = intArrayOf(44100, 48000, 88200, 96000, 176400, 192000, 352800, 384000)
+
+        /** Кодировки глубже 16 бит, которые проверяются напрямую. */
+        private val PROBE_ENCS = intArrayOf(
+            AudioFormat.ENCODING_PCM_24BIT_PACKED,
+            AudioFormat.ENCODING_PCM_32BIT,
+            AudioFormat.ENCODING_PCM_FLOAT
+        )
+
+        private fun isUsb(t: Int): Boolean = t == AudioDeviceInfo.TYPE_USB_DEVICE ||
+            t == AudioDeviceInfo.TYPE_USB_HEADSET ||
+            t == AudioDeviceInfo.TYPE_USB_ACCESSORY
+
+        private fun isBt(t: Int): Boolean = t == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP ||
+            t == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
+            t == AudioDeviceInfo.TYPE_HEARING_AID ||
+            t == AudioDeviceInfo.TYPE_BLE_HEADSET ||
+            t == AudioDeviceInfo.TYPE_BLE_SPEAKER ||
+            t == AudioDeviceInfo.TYPE_BLE_BROADCAST
+
+        /** Снимает все наши настройки микшера у USB-устройств (при выключении Hi-Res движка). */
+        fun clearPreferred(ctx: Context) {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) return
+            try {
+                val am = ctx.getSystemService(AudioManager::class.java) ?: return
+                val aa = AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                    .build()
+                am.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+                    .filter { isUsb(it.type) }
+                    .forEach { am.clearPreferredMixerAttributes(aa, it) }
+            } catch (t: Throwable) {
+            }
+        }
+    }
+}
