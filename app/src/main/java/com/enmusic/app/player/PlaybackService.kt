@@ -1,0 +1,873 @@
+package com.enmusic.app.player
+
+import android.app.PendingIntent
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.util.Log
+import androidx.media3.common.AudioAttributes
+import androidx.media3.common.C
+import androidx.media3.common.DeviceInfo
+import androidx.media3.common.ForwardingPlayer
+import androidx.media3.common.Format
+import androidx.media3.common.MediaItem
+import androidx.media3.common.MimeTypes
+import androidx.media3.common.PlaybackException
+import androidx.media3.common.Player
+import androidx.media3.common.audio.AudioProcessingPipeline
+import androidx.media3.common.audio.AudioProcessor
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.DataSpec
+import androidx.media3.datasource.DefaultDataSource
+import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.datasource.ResolvingDataSource
+import androidx.media3.exoplayer.DefaultLoadControl
+import androidx.media3.exoplayer.DefaultRenderersFactory
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.exoplayer.audio.AudioSink
+import androidx.media3.exoplayer.audio.DefaultAudioSink
+import androidx.media3.exoplayer.audio.ForwardingAudioSink
+import androidx.media3.session.CommandButton
+import androidx.media3.session.MediaSession
+import androidx.media3.session.MediaSessionService
+import androidx.media3.session.SessionCommand
+import androidx.media3.session.SessionResult
+import com.enmusic.app.MainActivity
+import com.enmusic.app.R
+import com.enmusic.app.data.AudioCache
+import com.enmusic.app.data.OnlineApi
+import com.google.common.collect.ImmutableList
+import com.google.common.util.concurrent.Futures
+import com.google.common.util.concurrent.ListenableFuture
+import java.io.IOException
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CopyOnWriteArraySet
+import kotlin.math.max
+
+/**
+ * Float32-цепочка обработки перед системным sink.
+ *
+ * Встроенные обработчики DefaultAudioSink не работают при float-выходе (24/32 бит и float идут мимо них),
+ * поэтому в Hi-Res режиме обработка вынесена сюда: вход приводится к Float 32, проходит через обработчики
+ * (эквалайзер наушников, баланс, ресемплер) и уходит во внутренний sink уже в Float 32 и на целевой частоте.
+ *
+ * bypass = true (режим perfect): цепочка не создаётся, формат и данные уходят во внутренний sink без изменений.
+ * Если обработчики не приняли формат или ни один не активен, поток тоже идёт без изменений.
+ * Значение bypass читается при каждой настройке sink (смена трека или формата, перезапуск плеера).
+ */
+@OptIn(UnstableApi::class)
+class FloatChainAudioSink(
+    inner: AudioSink,
+    private val processors: List<AudioProcessor>
+) : ForwardingAudioSink(inner) {
+
+    /** true: чистый тракт, обработчики полностью обходятся. */
+    @Volatile
+    var bypass = true
+
+    private var pipe: AudioProcessingPipeline? = null
+    private var inEnc = C.ENCODING_INVALID
+    private var outRate = 44100
+    private var outFrameBytes = 8
+
+    // Текущий входной буфер (уже в Float 32) и исходный буфер, по которому он получен.
+    private var cur: ByteBuffer? = null
+    private var curSrc: ByteBuffer? = null
+
+    // Выход обработчиков, который ещё не принят внутренним sink, и его длина в кадрах.
+    private var held: ByteBuffer? = null
+    private var heldFrames = 0
+
+    // true, пока held не принят внутренним sink. hasRemaining() для этого не годится:
+    // нижний sink может сразу сдвинуть position и дописывать из своего буфера.
+    private var heldPending = false
+
+    private var outTimeUs = C.TIME_UNSET
+    private var eosQueued = false
+    private var drained = false
+    private var poolBuf: ByteBuffer? = null
+
+    override fun configure(inputFormat: Format, specifiedBufferSize: Int, outputChannels: IntArray?) {
+        dropChain()
+        var f = inputFormat
+        val src = inputFormat.pcmEncoding
+        if (!bypass && processors.isNotEmpty() &&
+            MimeTypes.AUDIO_RAW == inputFormat.sampleMimeType && width(src) > 0
+        ) {
+            try {
+                val pl = AudioProcessingPipeline(ImmutableList.copyOf(processors))
+                val rate = if (inputFormat.sampleRate > 0) inputFormat.sampleRate else 44100
+                val ch = max(1, inputFormat.channelCount)
+                val out = pl.configure(AudioProcessor.AudioFormat(rate, ch, C.ENCODING_PCM_FLOAT))
+                pl.flush()
+                if (pl.isOperational()) {
+                    pipe = pl
+                    inEnc = src
+                    outRate = out.sampleRate
+                    outFrameBytes = max(1, width(out.encoding) * out.channelCount)
+                    f = inputFormat.buildUpon()
+                        .setPcmEncoding(out.encoding)
+                        .setSampleRate(out.sampleRate)
+                        .setChannelCount(out.channelCount)
+                        .build()
+                } else {
+                    pl.reset()
+                }
+            } catch (e: AudioProcessor.UnhandledAudioFormatException) {
+                // Обработчик не принял Float 32: играем чисто, без сбоя.
+                Log.w(TAG, "Цепочка не приняла формат, поток идёт без обработки", e)
+                pipe = null
+            }
+        }
+        super.configure(f, specifiedBufferSize, outputChannels)
+    }
+
+    override fun handleBuffer(buffer: ByteBuffer, presentationTimeUs: Long, encodedAccessUnitCount: Int): Boolean {
+        if (pipe == null) return super.handleBuffer(buffer, presentationTimeUs, encodedAccessUnitCount)
+        if (curSrc !== buffer) {
+            // Новый входной буфер. Повторные вызовы с тем же буфером продолжают тот же проход.
+            // Процессоры читают через getFloat()/asFloatBuffer(): порядок байт только native.
+            buffer.order(ByteOrder.nativeOrder())
+            cur = if (inEnc == C.ENCODING_PCM_FLOAT) buffer else toFloat(buffer)
+            curSrc = buffer
+            outTimeUs = presentationTimeUs
+        }
+        return pump()
+    }
+
+    /** Гоняет данные: отдаёт выход обработчиков во внутренний sink, подаёт вход. true, когда входной буфер обработан целиком. */
+    private fun pump(): Boolean {
+        val pl = pipe ?: return true
+        while (true) {
+            if (!writeHeld()) return false
+            if (take(pl)) continue
+            val c = cur
+            if (c != null && c.hasRemaining()) {
+                val before = c.remaining()
+                pl.queueInput(c)
+                if (c.remaining() == before && !take(pl)) return false
+                continue
+            }
+            cur = null
+            curSrc = null
+            return true
+        }
+    }
+
+    /** Дописывает во внутренний sink остаток выхода. false, если sink пока полон. */
+    private fun writeHeld(): Boolean {
+        val h = held ?: return true
+        if (heldPending) {
+            if (!super.handleBuffer(h, if (outTimeUs == C.TIME_UNSET) 0L else outTimeUs, 1)) {
+                return false
+            }
+            heldPending = false
+        }
+        if (outTimeUs != C.TIME_UNSET) outTimeUs += heldFrames * 1_000_000L / outRate
+        held = null
+        return true
+    }
+
+    /** Забирает новый выход обработчиков. true, если он есть. */
+    private fun take(pl: AudioProcessingPipeline): Boolean {
+        val o = pl.output
+        if (!o.hasRemaining()) return false
+        held = o
+        heldPending = true
+        heldFrames = o.remaining() / outFrameBytes
+        return true
+    }
+
+    override fun playToEndOfStream() {
+        val pl = pipe
+        if (pl != null && !drained) {
+            if (!eosQueued) {
+                pl.queueEndOfStream()
+                eosQueued = true
+            }
+            // Хвост из обработчиков: если sink полон, вернёмся при следующем вызове.
+            while (true) {
+                if (!writeHeld()) return
+                if (!take(pl)) break
+            }
+            drained = true
+        }
+        super.playToEndOfStream()
+    }
+
+    override fun isEnded(): Boolean = (pipe == null || drained) && super.isEnded()
+
+    override fun hasPendingData(): Boolean = heldPending || super.hasPendingData()
+
+    override fun flush() {
+        cur = null
+        curSrc = null
+        held = null
+        heldPending = false
+        eosQueued = false
+        drained = false
+        outTimeUs = C.TIME_UNSET
+        pipe?.flush()
+        super.flush()
+    }
+
+    override fun reset() {
+        dropChain()
+        super.reset()
+    }
+
+    override fun release() {
+        dropChain()
+        super.release()
+    }
+
+    private fun dropChain() {
+        pipe?.reset()
+        pipe = null
+        cur = null
+        curSrc = null
+        held = null
+        heldPending = false
+        eosQueued = false
+        drained = false
+        outTimeUs = C.TIME_UNSET
+    }
+
+    private fun width(e: Int): Int = when (e) {
+        C.ENCODING_PCM_16BIT -> 2
+        C.ENCODING_PCM_24BIT -> 3
+        C.ENCODING_PCM_32BIT, C.ENCODING_PCM_FLOAT -> 4
+        else -> 0
+    }
+
+    private fun read(src: ByteBuffer): Float = when (inEnc) {
+        C.ENCODING_PCM_16BIT -> src.getShort() * (1f / 32768f)
+        C.ENCODING_PCM_24BIT -> {
+            val b0 = src.get().toInt() and 0xFF
+            val b1 = src.get().toInt() and 0xFF
+            val b2 = src.get().toInt()
+            (((b2 shl 16) or (b1 shl 8) or b0) * (1.0 / 8388608.0)).toFloat()
+        }
+        C.ENCODING_PCM_32BIT -> (src.getInt() * (1.0 / 2147483648.0)).toFloat()
+        else -> src.getFloat().let { if (it.isFinite()) it else 0f }
+    }
+
+    /** Переводит 16/24/32 бит в Float 32 без потерь (один переиспользуемый прямой буфер). Исходный буфер потребляется целиком. */
+    private fun toFloat(src: ByteBuffer): ByteBuffer {
+        val n = src.remaining() / width(inEnc)
+        val need = n * 4
+        var b = poolBuf
+        if (b == null || b.capacity() < need) {
+            b = ByteBuffer.allocateDirect(max(need, 65536) * 2).order(ByteOrder.nativeOrder())
+            poolBuf = b
+        }
+        b.clear()
+        b.order(ByteOrder.nativeOrder())
+        for (i in 0 until n) b.putFloat(read(src))
+        b.flip()
+        src.position(src.limit())
+        return b
+    }
+
+    private companion object {
+        const val TAG = "FloatChainAudioSink"
+    }
+}
+
+class PlaybackService : MediaSessionService() {
+    private var session: MediaSession? = null
+    private var player: ExoPlayer? = null
+    private var guarded: Player? = null
+    private val stereo = StereoProcessor()
+    private val punch = SpatialPunchProcessor()
+    private val hpEq = HeadphoneEqProcessor()
+    private val dvc = DvcProcessor()
+    private val dvcInfo: DeviceInfo = DeviceInfo.Builder(DeviceInfo.PLAYBACK_TYPE_REMOTE)
+        .setMinVolume(0)
+        .setMaxVolume(DvcProcessor.MAX_STEP)
+        .build()
+    private var dvcDispatch: (() -> Unit)? = null
+    private var dvcLiveApplied = false
+
+    // Нативный ресемплер (Oboe) для апсемплинга до 192/384 кГц. Один экземпляр на всю жизнь сервиса:
+    // HiResEngine сам ставит ему целевую частоту. Если нативная часть не загрузилась, Hi-Res работает без ресемплера.
+    private val resampler: NativeResamplerProcessor? = try {
+        NativeResamplerProcessor()
+    } catch (t: Throwable) {
+        Log.w(TAG, "Ресемплер недоступен", t)
+        null
+    }
+
+    private var punchRoute: SpatialPunchRoute? = null
+    private var fx: FxEngine? = null
+    private var hrSink: HiResAudioSink? = null
+    private var chainSink: FloatChainAudioSink? = null
+    private var directSink: Direct32AudioSink? = null
+    private var hrEngine: HiResEngine? = null
+    private var hrMode = false
+
+    // Последнее применённое значение bypass (null до первой привязки) и признак сбоя цепочки.
+    private var chainApplied: Boolean? = null
+    private var chainFault = false
+
+    private val handler = Handler(Looper.getMainLooper())
+    private val shuffleCmd = SessionCommand(ACTION_SHUFFLE, Bundle.EMPTY)
+    private val closeCmd = SessionCommand(ACTION_CLOSE, Bundle.EMPTY)
+
+    // Следит за perfect и за выходом (USB ЦАП, Bluetooth): при смене включает или выключает цепочку.
+    private val chainWatch = object : Runnable {
+        override fun run() {
+            if (!hrMode) return
+            syncChain()
+            handler.postDelayed(this, WATCH_MS)
+        }
+    }
+
+    // Сколько раз подряд не открылся поток онлайн-трека (обнуляется при переходе к треку).
+    private val onlineTries = ConcurrentHashMap<String, Int>()
+
+    private fun layout(player: Player): ImmutableList<CommandButton> {
+        val shuffle = CommandButton.Builder()
+            .setDisplayName("Перемешать")
+            .setIconResId(if (player.shuffleModeEnabled) R.drawable.ic_notif_shuffle_on else R.drawable.ic_notif_shuffle_off)
+            .setSessionCommand(shuffleCmd)
+            .build()
+        val close = CommandButton.Builder()
+            .setDisplayName("Закрыть")
+            .setIconResId(R.drawable.ic_notif_close)
+            .setSessionCommand(closeCmd)
+            .build()
+        return ImmutableList.of(shuffle, close)
+    }
+
+    private inner class Callback : MediaSession.Callback {
+        override fun onConnect(
+            session: MediaSession,
+            controller: MediaSession.ControllerInfo
+        ): MediaSession.ConnectionResult {
+            val commands = MediaSession.ConnectionResult.DEFAULT_SESSION_COMMANDS.buildUpon()
+                .add(shuffleCmd)
+                .add(closeCmd)
+                .build()
+            return MediaSession.ConnectionResult.AcceptedResultBuilder(session)
+                .setAvailableSessionCommands(commands)
+                .setCustomLayout(layout(session.player))
+                .build()
+        }
+
+        override fun onCustomCommand(
+            session: MediaSession,
+            controller: MediaSession.ControllerInfo,
+            customCommand: SessionCommand,
+            args: Bundle
+        ): ListenableFuture<SessionResult> {
+            val p = session.player
+            when (customCommand.customAction) {
+                ACTION_SHUFFLE -> p.shuffleModeEnabled = !p.shuffleModeEnabled
+                ACTION_CLOSE -> {
+                    p.pause()
+                    p.stop()
+                }
+            }
+            return Futures.immediateFuture(SessionResult(SessionResult.RESULT_SUCCESS))
+        }
+    }
+
+    /**
+     * Ссылки enmusic-online://t?id=..&a=..&t=..&d=..&pv=.. превращаются в настоящий адрес аудиопотока.
+     * Играет только полный трек, который ищет OnlineStreams; 30-секундный фрагмент (pv) больше не используется.
+     * Вызывается в потоке загрузки ExoPlayer, блокировать можно.
+     */
+    @OptIn(UnstableApi::class)
+    private val onlineResolver = object : ResolvingDataSource.Resolver {
+        @Throws(IOException::class)
+        override fun resolveDataSpec(dataSpec: DataSpec): DataSpec {
+            val u = dataSpec.uri
+            if (u.scheme != OnlineApi.SCHEME) return dataSpec
+            val id = u.getQueryParameter("id").orEmpty()
+            try {
+                val r = OnlineStreams.resolve(
+                    id,
+                    u.getQueryParameter("a").orEmpty(),
+                    u.getQueryParameter("t").orEmpty(),
+                    u.getQueryParameter("d")?.toIntOrNull() ?: 0
+                )
+                // формат потока запоминается: по нему «Скачать» копирует трек из кэша с правильным расширением
+                AudioCache.noteExt(this@PlaybackService, id, OnlineStreams.quality, r.ext)
+                return dataSpec.withUri(Uri.parse(r.url))
+            } catch (e: Exception) {
+                throw IOException("Нет аудиопотока", e)
+            }
+        }
+    }
+
+    /** Полный поток не найден: сообщаем приложению (оно покажет подсказку). */
+    private fun markMissing(id: String) {
+        OnlineStreams.fallbackId = id
+        OnlineStreams.fallbackTick++
+    }
+
+    /** Пока играет текущий трек, заранее находим ссылки двух следующих онлайн-треков очереди (с учётом shuffle и повтора). */
+    private fun prefetchNext(p: Player) {
+        val tl = p.currentTimeline
+        if (tl.isEmpty) return
+        val cur = p.currentMediaItemIndex
+        var i = p.nextMediaItemIndex
+        val q = OnlineStreams.quality
+        for (k in 0 until PREFETCH_AHEAD) {
+            if (i == C.INDEX_UNSET || i < 0 || i >= p.mediaItemCount || i == cur) return
+            val u = p.getMediaItemAt(i).localConfiguration?.uri
+            if (u != null && u.scheme == OnlineApi.SCHEME) {
+                val id = u.getQueryParameter("id").orEmpty()
+                OnlineStreams.prefetch(
+                    id,
+                    u.getQueryParameter("a").orEmpty(),
+                    u.getQueryParameter("t").orEmpty(),
+                    u.getQueryParameter("d")?.toIntOrNull() ?: 0
+                ) { AudioCache.fullExt(this@PlaybackService, id, q) != null }
+            }
+            i = tl.getNextWindowIndex(i, p.repeatMode, p.shuffleModeEnabled)
+        }
+    }
+
+    @OptIn(UnstableApi::class)
+    private fun mediaSourceFactory(): DefaultMediaSourceFactory {
+        val http = DefaultHttpDataSource.Factory()
+            .setUserAgent(NpDownloader.USER_AGENT)
+            .setAllowCrossProtocolRedirects(true)
+            .setConnectTimeoutMs(8_000)
+            .setReadTimeoutMs(12_000)
+        val upstream = DefaultDataSource.Factory(this, http)
+        val resolving = ResolvingDataSource.Factory(upstream, onlineResolver)
+        // онлайн-треки идут через общий SimpleCache (до 1.5 ГБ), локальные и скачанные файлы напрямую, мимо кэша
+        return DefaultMediaSourceFactory(this).setDataSourceFactory(AudioCache.dataSourceFactory(this, resolving, upstream))
+    }
+
+    /**
+     * Обычный режим: sink с обработчиками (эквалайзер, баланс, пространственный звук), 24/32-битные файлы режутся до 16 бит.
+     *
+     * Hi-Res режим: sink с float-выходом. Порядок слоёв (снаружи внутрь):
+     * HiResAudioSink (разрядность, усиление, лимитер) → FloatChainAudioSink → RearmAudioSink → DefaultAudioSink.
+     * Пока perfect выключен, FloatChainAudioSink прогоняет звук в Float 32 через баланс, эквалайзер наушников
+     * и нативный ресемплер (апсемплинг до 192/384 кГц). Ресемплер стоит последним: фильтры считаются
+     * на частоте файла, а не на 192/384 кГц. Когда perfect включён, цепочка обходится полностью:
+     * звук идёт во внутренний sink без обработки.
+     */
+    @OptIn(UnstableApi::class)
+    private fun buildPlayer(hr: Boolean): ExoPlayer {
+        hrSink = null
+        chainSink = null
+        directSink = null
+        val renderers = object : DefaultRenderersFactory(this) {
+            override fun buildAudioSink(
+                context: Context,
+                enableFloatOutput: Boolean,
+                enableAudioTrackPlaybackParams: Boolean
+            ): AudioSink? {
+                val b = DefaultAudioSink.Builder(context)
+                    .setEnableFloatOutput(hr || enableFloatOutput)
+                    .setEnableAudioTrackPlaybackParams(enableAudioTrackPlaybackParams)
+                if (!hr) b.setAudioProcessors(arrayOf<AudioProcessor>(stereo, hpEq, punch))
+                val rearm: AudioSink = RearmAudioSink(b.build())
+                if (!hr) return rearm
+                // Direct32AudioSink: при depth = 32 бит открывает AudioTrack в PCM_32BIT, иначе пропускает всё в rearm.
+                val inner: AudioSink = Direct32AudioSink(rearm).also { directSink = it }
+                val chain = FloatChainAudioSink(inner, listOfNotNull<AudioProcessor>(stereo, hpEq, dvc, resampler))
+                    .also { chainSink = it }
+                return HiResAudioSink(chain).also { hrSink = it }
+            }
+        }
+        // Малый порог старта: песня начинает играть после первых 0.5 с, остальное догружается в фоне.
+        val loadControl = DefaultLoadControl.Builder()
+            .setBufferDurationsMs(15_000, 50_000, 500, 1_000)
+            .build()
+        val p = ExoPlayer.Builder(this, renderers)
+            .setLoadControl(loadControl)
+            .setMediaSourceFactory(mediaSourceFactory())
+            .setAudioAttributes(
+                AudioAttributes.Builder()
+                    .setUsage(C.USAGE_MEDIA)
+                    .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC)
+                    .apply {
+                        // Hi-Res: просим систему не пропускать поток через Spatializer (Android 12L+)
+                        if (hr && Build.VERSION.SDK_INT >= 32) {
+                            setSpatializationBehavior(C.SPATIALIZATION_BEHAVIOR_NEVER)
+                        }
+                    }
+                    .build(),
+                true
+            )
+            .setHandleAudioBecomingNoisy(true)
+            .build()
+        p.addListener(object : Player.Listener {
+            override fun onShuffleModeEnabledChanged(shuffleModeEnabled: Boolean) {
+                val g = guarded ?: return
+                session?.setCustomLayout(layout(g))
+            }
+
+            override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+                mediaItem?.mediaId?.let { onlineTries.remove(it) }
+                prefetchNext(p)
+                // Смена трека: сразу сверяем цепочку с perfect и текущим выходом.
+                if (hrMode) syncChain()
+            }
+
+            override fun onPlaybackStateChanged(playbackState: Int) {
+                if (playbackState == Player.STATE_READY) prefetchNext(p)
+            }
+
+            override fun onPlayerError(error: PlaybackException) {
+                // Онлайн-трек: ссылка могла устареть или поток не открылся. Дважды ищем заново, затем пропускаем трек.
+                val cur = p.currentMediaItem
+                if (cur != null && cur.localConfiguration?.uri?.scheme == OnlineApi.SCHEME && error.errorCode / 1000 == 2) {
+                    val id = cur.mediaId
+                    val n = onlineTries[id] ?: 0
+                    if (n < 2) {
+                        onlineTries[id] = n + 1
+                        OnlineStreams.invalidate(id)
+                        p.prepare()
+                        return
+                    }
+                    onlineTries.remove(id)
+                    markMissing(id)
+                    if (p.hasNextMediaItem()) {
+                        p.seekToNextMediaItem()
+                        p.prepare()
+                        p.play()
+                    }
+                    return
+                }
+                val st = AudioFx.state
+                if (st.sp != 0f || st.vo != 0f) {
+                    AudioFx.update { it.copy(sp = 0f, vo = 0f) }
+                    p.prepare()
+                } else if (hrMode && error.errorCode / 1000 == 5 && chainSink?.bypass == false) {
+                    // Ошибка вывода при включённой цепочке: уходим на чистый тракт, дальше разбирается Hi-Res движок.
+                    chainFault = true
+                    updateChain()
+                    p.prepare()
+                } else if (hrMode && hrEngine?.recover() == true) {
+                    p.prepare()
+                }
+            }
+        })
+        return p
+    }
+
+    private fun guard(player: ExoPlayer): Player {
+        val listeners = CopyOnWriteArraySet<Player.Listener>()
+        val g = object : ForwardingPlayer(player) {
+            override fun play() {
+                if (playbackState == Player.STATE_IDLE && mediaItemCount > 0) prepare()
+                super.play()
+            }
+
+            override fun setPlayWhenReady(playWhenReady: Boolean) {
+                if (playWhenReady && playbackState == Player.STATE_IDLE && mediaItemCount > 0) prepare()
+                super.setPlayWhenReady(playWhenReady)
+            }
+
+            override fun addListener(listener: Player.Listener) {
+                listeners.add(listener)
+                super.addListener(listener)
+            }
+
+            override fun removeListener(listener: Player.Listener) {
+                listeners.remove(listener)
+                super.removeListener(listener)
+            }
+
+            // DVC: системный ползунок становится удалённым (0..30), громкость ведёт приложение.
+            override fun getDeviceInfo(): DeviceInfo =
+                if (dvcLive()) dvcInfo else super.getDeviceInfo()
+
+            override fun getDeviceVolume(): Int =
+                if (dvcLive()) HiRes.dvcStep else super.getDeviceVolume()
+
+            override fun isDeviceMuted(): Boolean =
+                if (dvcLive()) HiRes.dvcMuted else super.isDeviceMuted()
+
+            override fun getAvailableCommands(): Player.Commands {
+                val base = super.getAvailableCommands()
+                if (!dvcLive()) return base
+                return base.buildUpon()
+                    .addAll(
+                        Player.COMMAND_GET_DEVICE_VOLUME,
+                        Player.COMMAND_SET_DEVICE_VOLUME,
+                        Player.COMMAND_SET_DEVICE_VOLUME_WITH_FLAGS,
+                        Player.COMMAND_ADJUST_DEVICE_VOLUME,
+                        Player.COMMAND_ADJUST_DEVICE_VOLUME_WITH_FLAGS
+                    )
+                    .build()
+            }
+
+            override fun isCommandAvailable(command: Int): Boolean = getAvailableCommands().contains(command)
+
+            @Suppress("OVERRIDE_DEPRECATION")
+            override fun setDeviceVolume(volume: Int) {
+                if (dvcLive()) HiRes.applyDvcStep(volume) else super.setDeviceVolume(volume)
+            }
+
+            override fun setDeviceVolume(volume: Int, flags: Int) {
+                if (dvcLive()) HiRes.applyDvcStep(volume) else super.setDeviceVolume(volume, flags)
+            }
+
+            @Suppress("OVERRIDE_DEPRECATION")
+            override fun increaseDeviceVolume() {
+                if (dvcLive()) HiRes.applyDvcStep(HiRes.dvcStep + 1) else super.increaseDeviceVolume()
+            }
+
+            override fun increaseDeviceVolume(flags: Int) {
+                if (dvcLive()) HiRes.applyDvcStep(HiRes.dvcStep + 1) else super.increaseDeviceVolume(flags)
+            }
+
+            @Suppress("OVERRIDE_DEPRECATION")
+            override fun decreaseDeviceVolume() {
+                if (dvcLive()) HiRes.applyDvcStep(HiRes.dvcStep - 1) else super.decreaseDeviceVolume()
+            }
+
+            override fun decreaseDeviceVolume(flags: Int) {
+                if (dvcLive()) HiRes.applyDvcStep(HiRes.dvcStep - 1) else super.decreaseDeviceVolume(flags)
+            }
+
+            @Suppress("OVERRIDE_DEPRECATION")
+            override fun setDeviceMuted(muted: Boolean) {
+                if (dvcLive()) HiRes.applyDvcMuted(muted) else super.setDeviceMuted(muted)
+            }
+
+            override fun setDeviceMuted(muted: Boolean, flags: Int) {
+                if (dvcLive()) HiRes.applyDvcMuted(muted) else super.setDeviceMuted(muted, flags)
+            }
+        }
+        // Сообщает MediaSession, что шаг DVC поменялся (индикатор системной громкости).
+        dvcDispatch = {
+            val v = g.getDeviceVolume()
+            val m = g.isDeviceMuted()
+            listeners.forEach { it.onDeviceVolumeChanged(v, m) }
+        }
+        return g
+    }
+
+    /**
+     * Сверяет цепочку с состоянием Hi-Res: bypass включён, если у текущего выхода включён perfect (или цепочка дала сбой).
+     * Пока bypass выключен, работает FxEngine: он задаёт параметры эквалайзера и баланса. При perfect он остановлен.
+     * Возвращает true, если bypass поменялся и плееру нужен перезапуск, чтобы sink настроился заново.
+     */
+    private fun updateChain(): Boolean {
+        val c = chainSink ?: return false
+        if (!hrMode) return false
+        val bypass = HiRes.profile(HiRes.route).perfect || chainFault
+        c.bypass = bypass
+        // DVC живёт только внутри цепочки: при bypass (perfect или сбой) он выключен.
+        val dvcOn = !bypass && HiRes.profile(HiRes.route).dvc
+        val dvcFlip = dvc.enabled != dvcOn
+        dvc.enabled = dvcOn
+        val p = player
+        if (p != null) {
+            if (!bypass && fx == null) {
+                fx = FxEngine(p, stereo, hpEq).also { it.start() }
+            } else if (bypass && fx != null) {
+                fx?.release()
+                fx = null
+            }
+        }
+        val prev = chainApplied
+        chainApplied = bypass
+        return prev != null && (prev != bypass || dvcFlip)
+    }
+
+    private fun syncChain() {
+        if (updateChain()) player?.let { restartPlayer(it) }
+        syncDvcSession()
+    }
+
+    /** DVC реально ведёт громкость: Hi-Res включён, Bit-Perfect выключен, цепочка не отключена из-за сбоя. */
+    private fun dvcLive(): Boolean = hrMode && !chainFault && HiRes.dvcActive
+
+    /** Меняет тип устройства сессии (локальный или удалённый ползунок): сессия получает новый ForwardingPlayer. */
+    private fun syncDvcSession() {
+        if (dvcLive() == dvcLiveApplied) return
+        handler.post {
+            val live = dvcLive()
+            if (live == dvcLiveApplied) return@post
+            dvcLiveApplied = live
+            val p = player ?: return@post
+            val s = session ?: return@post
+            val g = guard(p)
+            guarded = g
+            s.setPlayer(g)
+            s.setCustomLayout(layout(g))
+        }
+    }
+
+    private fun onDvcChanged() {
+        dvc.step = HiRes.dvcStep
+        dvc.muted = HiRes.dvcMuted
+        syncChain()
+        dvcDispatch?.invoke()
+    }
+
+    /** Остановка и повторная подготовка: позиция и очередь сохраняются, формат sink применяется заново. */
+    private fun restartPlayer(p: ExoPlayer) {
+        if (p.mediaItemCount == 0 || p.playbackState == Player.STATE_IDLE) return
+        val play = p.playWhenReady
+        p.stop()
+        p.prepare()
+        p.playWhenReady = play
+    }
+
+    @OptIn(UnstableApi::class)
+    private fun bindEngines(p: ExoPlayer, hr: Boolean) {
+        p.volume = 1f
+        dvc.step = HiRes.dvcStep
+        dvc.muted = HiRes.dvcMuted
+        chainApplied = null
+        if (!hr) {
+            fx = FxEngine(p, stereo, hpEq).also { it.start() }
+            hrEngine = null
+            return
+        }
+        fx = null
+        val sink = hrSink
+        // Ресемплер передаётся движку: он сам ставит целевую частоту при смене трека, выхода и профиля.
+        hrEngine = if (sink != null) HiResEngine(this, p, sink, resampler, directSink).also { it.start() } else null
+        // Движок уже определил выход (HiRes.route), теперь выставляем bypass и при необходимости запускаем FxEngine.
+        updateChain()
+        handler.removeCallbacks(chainWatch)
+        handler.postDelayed(chainWatch, WATCH_MS)
+    }
+
+    private fun unbindEngines() {
+        handler.removeCallbacks(chainWatch)
+        fx?.release()
+        fx = null
+        hrEngine?.release()
+        hrEngine = null
+        dvc.enabled = false
+        chainSink = null
+        directSink = null
+        chainApplied = null
+    }
+
+    @OptIn(UnstableApi::class)
+    override fun onCreate() {
+        super.onCreate()
+        OnlineStreams.attach(this)
+        AudioFx.init(this)
+        HiRes.init(this)
+        punchRoute = SpatialPunchRoute(this, punch).also { it.start() }
+        val hr = AudioFx.state.hr
+        hrMode = hr
+        HiResEngine.clearPreferred(this)
+        val p = buildPlayer(hr)
+        player = p
+        val g = guard(p)
+        guarded = g
+
+        val open = Intent(this, MainActivity::class.java).apply {
+            putExtra("open_np", true)
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        val pi = PendingIntent.getActivity(
+            this,
+            0,
+            open,
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        val s = MediaSession.Builder(this, g)
+            .setSessionActivity(pi)
+            .setCallback(Callback())
+            .build()
+        s.setCustomLayout(layout(g))
+        session = s
+        dvcLiveApplied = dvcLive()
+        bindEngines(p, hr)
+        syncDvcSession()
+        HiRes.rebuild = { on -> handler.post { rebuild(on) } }
+        HiRes.onDvc = { handler.post { onDvcChanged() } }
+    }
+
+    /**
+     * Переключение Hi-Res движка: sink нельзя поменять у работающего плеера, поэтому собирается новый плеер,
+     * а очередь, позиция, повтор и перемешивание переносятся в него.
+     * Движки привязываются до подготовки очереди: bypass и целевая частота ресемплера выставлены ещё до первой настройки sink.
+     */
+    private fun rebuild(on: Boolean) {
+        if (on == hrMode) return
+        val old = player ?: return
+        val s = session ?: return
+        val items = List(old.mediaItemCount) { old.getMediaItemAt(it) }
+        val idx = old.currentMediaItemIndex
+        val pos = old.currentPosition
+        val play = old.playWhenReady
+        val rep = old.repeatMode
+        val shuf = old.shuffleModeEnabled
+
+        unbindEngines()
+        HiResEngine.clearPreferred(this)
+        hrMode = on
+        chainFault = false
+        val np = buildPlayer(on)
+        val ng = guard(np)
+        player = np
+        guarded = ng
+        s.setPlayer(ng)
+        dvcLiveApplied = dvcLive()
+        old.release()
+        bindEngines(np, on)
+        syncDvcSession()
+        if (items.isNotEmpty()) {
+            np.setMediaItems(items, idx, pos)
+            np.repeatMode = rep
+            np.shuffleModeEnabled = shuf
+            np.prepare()
+            np.playWhenReady = play
+        }
+        s.setCustomLayout(layout(ng))
+    }
+
+    override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaSession? = session
+
+    override fun onUpdateNotification(session: MediaSession, startInForegroundRequired: Boolean) {
+        val keep = session.player.mediaItemCount > 0
+        super.onUpdateNotification(session, if (keep) true else startInForegroundRequired)
+    }
+
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        val p = session?.player
+        if (p == null || p.mediaItemCount == 0 || p.playbackState == Player.STATE_IDLE) stopSelf()
+    }
+
+    override fun onDestroy() {
+        // фоновая докачка кэша не должна жить дольше сервиса
+        AudioCache.cancelFill()
+        HiRes.rebuild = null
+        HiRes.onDvc = null
+        punchRoute?.stop()
+        punchRoute = null
+        handler.removeCallbacksAndMessages(null)
+        unbindEngines()
+        HiResEngine.clearPreferred(this)
+        session?.run {
+            player.release()
+            release()
+        }
+        session = null
+        super.onDestroy()
+    }
+
+    companion object {
+        const val ACTION_SHUFFLE = "com.enmusic.app.SHUFFLE"
+        const val ACTION_CLOSE = "com.enmusic.app.CLOSE"
+        private const val PREFETCH_AHEAD = 2
+        private const val WATCH_MS = 500L
+        private const val TAG = "PlaybackService"
+    }
+}
